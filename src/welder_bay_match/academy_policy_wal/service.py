@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import functools
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any, Iterable
+import threading
+from typing import Any, Iterable, Sequence
 
 from .contracts import (
     AuditJournalEntry,
@@ -24,6 +26,24 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _locked(method):
+    """Serialize every use of the single shared SQLite connection.
+
+    The store exposes one connection (also shared by the multi-threaded HTTP
+    server).  sqlite3 connections are not safe for interleaved use from several
+    threads, and the explicit ``BEGIN IMMEDIATE`` transactions must never
+    overlap.  ``RLock`` keeps nested public calls (e.g. ``commit_batch`` reading
+    the active policy) re-entrant on the same thread.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self: "AcademyPolicyStore", *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class AcademyPolicyStore:
     """Manages versioned scheduling rules and ranking checkpoints over SQLite WAL."""
 
@@ -36,6 +56,8 @@ class AcademyPolicyStore:
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        # Must be created before any decorated public method runs.
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.db_path, isolation_level=None, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._configure_wal()
@@ -86,6 +108,23 @@ class AcademyPolicyStore:
                 detail_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS ticket_returns (
+                return_id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                slot_id TEXT NOT NULL,
+                center_id TEXT NOT NULL,
+                booth_code TEXT NOT NULL,
+                from_policy_version TEXT NOT NULL,
+                to_policy_version TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                event_ts_ms INTEGER,
+                detail_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ticket_returns_slot
+                ON ticket_returns(slot_id);
+            CREATE INDEX IF NOT EXISTS idx_ticket_returns_created
+                ON ticket_returns(created_at);
             """
         )
 
@@ -112,6 +151,7 @@ class AcademyPolicyStore:
             self._conn.execute("ROLLBACK;")
             raise
 
+    @_locked
     def close(self) -> None:
         self._conn.close()
 
@@ -130,6 +170,7 @@ class AcademyPolicyStore:
             (event_type, batch_id, policy_version, revision, json.dumps(detail, sort_keys=True), created_at or _utc_now()),
         )
 
+    @_locked
     def active_policy(self) -> PolicyRuleSnapshot:
         row = self._conn.execute(
             "SELECT policy_version, revision, params_json, is_active FROM policy_versions WHERE is_active = 1 LIMIT 1;"
@@ -140,6 +181,7 @@ class AcademyPolicyStore:
             row["policy_version"], row["revision"], json.loads(row["params_json"]), bool(row["is_active"])
         )
 
+    @_locked
     def active_checkpoint(self) -> CheckpointRecord:
         policy = self.active_policy()
         row = self._conn.execute(
@@ -159,10 +201,12 @@ class AcademyPolicyStore:
             created_at=row["created_at"],
         )
 
+    @_locked
     def frozen_batch_ids(self) -> frozenset[str]:
         rows = self._conn.execute("SELECT batch_id FROM batch_commits WHERE status = 'FROZEN';").fetchall()
         return frozenset(row["batch_id"] for row in rows)
 
+    @_locked
     def get_batch_record(self, batch_id: str) -> BatchCommitRecord | None:
         row = self._conn.execute("SELECT * FROM batch_commits WHERE batch_id = ?;", (batch_id,)).fetchone()
         if row is None:
@@ -177,6 +221,7 @@ class AcademyPolicyStore:
             summary=json.loads(row["summary_json"]),
         )
 
+    @_locked
     def publish_policy(
         self,
         new_policy: PolicyRuleSnapshot,
@@ -226,6 +271,7 @@ class AcademyPolicyStore:
             self._conn.execute("ROLLBACK;")
             raise
 
+    @_locked
     def commit_batch(
         self,
         batch_id: str,
@@ -295,6 +341,7 @@ class AcademyPolicyStore:
             self._conn.execute("ROLLBACK;")
             raise
 
+    @_locked
     def rollback_policy(
         self,
         target_version: str,
@@ -384,6 +431,7 @@ class AcademyPolicyStore:
             self._conn.execute("ROLLBACK;")
             raise
 
+    @_locked
     def retract_batch(self, batch_id: str, reason: str = "late_retraction") -> None:
         self._conn.execute("BEGIN IMMEDIATE;")
         try:
@@ -404,6 +452,7 @@ class AcademyPolicyStore:
             self._conn.execute("ROLLBACK;")
             raise
 
+    @_locked
     def record_audit_event(
         self,
         event_type: str,
@@ -420,6 +469,7 @@ class AcademyPolicyStore:
             self._conn.execute("ROLLBACK;")
             raise
 
+    @_locked
     def recent_audit(self, limit: int = 50) -> list[AuditJournalEntry]:
         rows = self._conn.execute(
             "SELECT seq, event_type, batch_id, policy_version, revision, detail_json, created_at "
@@ -439,9 +489,107 @@ class AcademyPolicyStore:
             for row in rows
         ]
 
+    @_locked
     def batch_counts(self) -> dict[str, int]:
         rows = self._conn.execute("SELECT status, COUNT(*) AS cnt FROM batch_commits GROUP BY status;").fetchall()
         counts = {"COMMITTED": 0, "FROZEN": 0}
         for row in rows:
             counts[str(row["status"])] = int(row["cnt"])
         return counts
+
+    @_locked
+    def record_ticket_returns(
+        self,
+        returns: Sequence[dict[str, Any]],
+        *,
+        to_policy_version: str,
+        revision: int,
+        reason: str = "expired_after_switch",
+    ) -> list[str]:
+        """Persist tickets returned to their centers after a policy switch.
+
+        Each return row is an auditable ledger fact; the call runs in one
+        ``BEGIN IMMEDIATE`` transaction together with a ``TICKETS_RETURNED``
+        journal entry.  Returns the generated ``return_id`` values.
+        """
+        import uuid
+
+        if not returns:
+            return []
+        self._conn.execute("BEGIN IMMEDIATE;")
+        return_ids: list[str] = []
+        try:
+            now = _utc_now()
+            batch_ids: list[str] = []
+            for item in returns:
+                return_id = str(item.get("return_id") or f"RET-{uuid.uuid4().hex[:16]}")
+                return_ids.append(return_id)
+                batch_id = str(item.get("batch_id", "-") or "-")
+                if batch_id != "-" and batch_id not in batch_ids:
+                    batch_ids.append(batch_id)
+                self._conn.execute(
+                    "INSERT INTO ticket_returns("
+                    "return_id, batch_id, slot_id, center_id, booth_code, "
+                    "from_policy_version, to_policy_version, reason, event_ts_ms, "
+                    "detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                    (
+                        return_id,
+                        batch_id,
+                        str(item["slot_id"]),
+                        str(item.get("center_id", "")),
+                        str(item.get("booth_code", "")),
+                        str(item.get("from_policy_version", "-")),
+                        to_policy_version,
+                        str(item.get("reason", reason)),
+                        int(item["event_ts_ms"]) if item.get("event_ts_ms") is not None else None,
+                        json.dumps(item.get("detail", {}), sort_keys=True),
+                        now,
+                    ),
+                )
+            self._append_audit(
+                "TICKETS_RETURNED",
+                ",".join(batch_ids) if batch_ids else "-",
+                to_policy_version,
+                int(revision),
+                {
+                    "reason": reason,
+                    "returned_count": len(returns),
+                    "slot_ids": [str(item["slot_id"]) for item in returns],
+                },
+                now,
+            )
+            self._conn.execute("COMMIT;")
+            return return_ids
+        except Exception:
+            self._conn.execute("ROLLBACK;")
+            raise
+
+    @_locked
+    def recent_ticket_returns(self, limit: int = 100) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT return_id, batch_id, slot_id, center_id, booth_code, "
+            "from_policy_version, to_policy_version, reason, event_ts_ms, "
+            "detail_json, created_at FROM ticket_returns ORDER BY rowid DESC LIMIT ?;",
+            (max(1, min(1000, int(limit))),),
+        ).fetchall()
+        return [
+            {
+                "return_id": row["return_id"],
+                "batch_id": row["batch_id"],
+                "slot_id": row["slot_id"],
+                "center_id": row["center_id"],
+                "booth_code": row["booth_code"],
+                "from_policy_version": row["from_policy_version"],
+                "to_policy_version": row["to_policy_version"],
+                "reason": row["reason"],
+                "event_ts_ms": row["event_ts_ms"],
+                "detail": json.loads(row["detail_json"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    @_locked
+    def returned_slot_ids(self) -> frozenset[str]:
+        rows = self._conn.execute("SELECT slot_id FROM ticket_returns;").fetchall()
+        return frozenset(row["slot_id"] for row in rows)

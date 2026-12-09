@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 from decimal import Decimal
 from pathlib import Path
+import threading
 from typing import Any, Iterable, Sequence
 
 from welder_bay_match.academy_policy_wal import (
@@ -21,6 +23,25 @@ from welder_bay_match.schedule_grad_step import ScheduleGradStepper
 from .contracts import AcademyStateView, AuditReconciliationDiff
 
 
+def _serialized(method):
+    """Serialize coordinator read-compute-commit critical sections.
+
+    The HTTP layer serves several center report threads on one coordinator.
+    Holding this re-entrant lock across a whole batch (or policy switch) makes
+    the optimistic revision check meaningful end-to-end and guarantees a
+    client can never observe a half-switched policy: a batch that starts before
+    a switch fully commits under the old snapshot, while every batch started
+    afterwards reads the new active revision.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self: "WelderBayMatchCoordinator", *args: Any, **kwargs: Any) -> Any:
+        with self.op_lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class WelderBayMatchCoordinator:
     """Coordinates intake, normalization, Decimal reduction, gating, and WAL commits."""
 
@@ -29,6 +50,7 @@ class WelderBayMatchCoordinator:
         db_path: str | Path = ":memory:",
         store: AcademyPolicyStore | None = None,
     ) -> None:
+        self.op_lock = threading.RLock()
         self.store = store or AcademyPolicyStore(db_path=db_path)
         self.intake = SlotIntakeEngine()
         self.normalizer = BoothNormalizer()
@@ -39,6 +61,7 @@ class WelderBayMatchCoordinator:
     def close(self) -> None:
         self.store.close()
 
+    @_serialized
     def academy_state(self) -> AcademyStateView:
         policy = self.store.active_policy()
         ckpt = self.store.active_checkpoint()
@@ -53,10 +76,12 @@ class WelderBayMatchCoordinator:
             frozen_batches=counts.get("FROZEN", 0),
         )
 
+    @_serialized
     def publish_policy(self, snapshot: PolicyRuleSnapshot) -> AcademyStateView:
         self.store.publish_policy(snapshot)
         return self.academy_state()
 
+    @_serialized
     def process_batch(
         self,
         batch_id: str,
@@ -243,6 +268,7 @@ class WelderBayMatchCoordinator:
             top_ranked_slots=top_ranked,
         )
 
+    @_serialized
     def rollback_policy(
         self,
         target_version: str,
@@ -251,9 +277,40 @@ class WelderBayMatchCoordinator:
     ) -> dict[str, Any]:
         return self.store.rollback_policy(target_version, retract_batch_ids=retract_batch_ids, reason=reason)
 
+    @_serialized
     def retract_batch(self, batch_id: str, reason: str = "late_retraction") -> None:
         self.store.retract_batch(batch_id, reason=reason)
 
+    @_serialized
+    def switch_policy_with_returns(
+        self,
+        candidate: PolicyRuleSnapshot,
+        returns: Sequence[dict[str, Any]],
+        *,
+        reason: str = "policy_switch",
+    ) -> dict[str, Any]:
+        """Atomically-ish publish the candidate and record expired-ticket returns.
+
+        The coordinator lock makes the publish plus the return ledger write a
+        single barrier against concurrent batch submissions.  Trial/dry-run
+        computations never call this path and therefore never touch the ledger.
+        """
+        checkpoint = self.store.publish_policy(candidate)
+        return_ids = self.store.record_ticket_returns(
+            returns,
+            to_policy_version=candidate.policy_version,
+            revision=checkpoint.revision,
+            reason=reason,
+        )
+        return {
+            "checkpoint_id": checkpoint.checkpoint_id,
+            "active_policy_version": checkpoint.policy_version,
+            "new_revision": checkpoint.revision,
+            "return_ids": return_ids,
+            "returned_count": len(return_ids),
+        }
+
+    @_serialized
     def audit_report(self, limit: int = 50) -> dict[str, Any]:
         state = self.academy_state().to_dict()
         entries = [

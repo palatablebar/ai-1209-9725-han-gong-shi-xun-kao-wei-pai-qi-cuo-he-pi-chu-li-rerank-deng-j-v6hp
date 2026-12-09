@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
+import tempfile
 from typing import Sequence
 
 from welder_bay_match.academy_policy_wal import FrozenBatchError, PolicyRuleSnapshot
@@ -12,6 +14,29 @@ from welder_bay_match.booth_bench_suite import BoothBenchRunner
 from welder_bay_match.exam_audit_diff import WelderBayMatchCoordinator
 from welder_bay_match.exam_slot_intake import WindowPolicy
 from welder_bay_match.http_api import create_http_server
+from welder_bay_match.policy_trial import PARITY_MODES_ALL, PARITY_MODES_CHUNKED
+from welder_bay_match.policy_trial.scenario import run_deterministic_trial_scenario
+
+
+def resolve_serve_db_path(raw_path: str) -> str:
+    """Use the configured DB path when its directory is writable.
+
+    The container/compose deployment provides ``WELDER_DB_PATH=/data/...`` with
+    a writable volume.  A bare local run (for example the documented command
+    without Docker) may lack ``/data``; fall back to a per-user temp location
+    instead of crashing at startup.
+    """
+    candidate = Path(raw_path)
+    try:
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+        probe = candidate.parent / ".welder-write-probe"
+        probe.touch()
+        probe.unlink()
+        return str(candidate)
+    except OSError:
+        fallback_dir = Path(tempfile.gettempdir()) / "welder_bay_match"
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        return str(fallback_dir / "welder_academy.db")
 
 
 def run_demo() -> dict[str, object]:
@@ -62,6 +87,46 @@ def run_demo() -> dict[str, object]:
         coord.close()
 
 
+def run_trial_command(args: argparse.Namespace) -> dict[str, object]:
+    """Run the adaptive trial/switch scenario with the 1s / 4MiB budget gates."""
+    if args.parity_modes == "all":
+        parity_modes = PARITY_MODES_ALL
+    elif args.parity_modes == "chunked":
+        parity_modes = PARITY_MODES_CHUNKED
+    else:
+        parity_modes = tuple(mode.strip() for mode in args.parity_modes.split(",") if mode.strip())
+
+    outcome = run_deterministic_trial_scenario(
+        items=args.items,
+        batch_size=args.batch_size,
+        seed=args.seed,
+        time_limit_ms=float(args.time_limit_ms),
+        memory_limit_kib=float(args.memory_limit_kib),
+        parity_modes=parity_modes,
+    )
+    candidate = outcome["candidate"]
+    return {
+        "command": "policy-trial-switch",
+        "candidate_policy": {
+            "policy_version": candidate.policy_version,
+            "revision": candidate.revision,
+            "heavy_coupon_mm": candidate.heavy_coupon_mm,
+            "soft_examiner_quota": candidate.soft_examiner_quota,
+            "hard_examiner_quota": candidate.hard_examiner_quota,
+            "base_lr": candidate.base_lr,
+        },
+        "corpus_size": outcome["corpus_size"],
+        "rare_heavy_ids": outcome["rare_heavy_ids"],
+        "activation_timeline": outcome["timeline"],
+        "alternative_activation_paths": outcome["alternative_paths"],
+        "budget": outcome["budget"],
+        "budget_trial": outcome["budget_trial"].to_dict(compact=True),
+        "switch": outcome["switch"].to_dict(compact=True),
+        "checks": outcome["checks"],
+        "all_passed": outcome["all_passed"],
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="welder_bay_match",
@@ -79,6 +144,21 @@ def build_parser() -> argparse.ArgumentParser:
         "fault-replay",
         aliases=["fuzz"],
         help="Replay large-offset, sentinel, time-window, and rollback freeze fault scenarios",
+    )
+
+    trial_p = sub.add_parser(
+        "trial",
+        help="Run ledger-isolated 1000-ticket policy trial, adaptive activation, and switch-return scenario",
+    )
+    trial_p.add_argument("--items", type=int, default=1000, help="Total trial tickets (budget target: 1000)")
+    trial_p.add_argument("--batch-size", type=int, default=50, help="Micro-batch size for parity modes")
+    trial_p.add_argument("--seed", type=int, default=2611, help="Deterministic scenario seed")
+    trial_p.add_argument("--time-limit-ms", type=float, default=1000.0, help="Wall-clock trial budget in milliseconds")
+    trial_p.add_argument("--memory-limit-kib", type=float, default=4096.0, help="tracemalloc peak budget in KiB (4 MiB)")
+    trial_p.add_argument(
+        "--parity-modes",
+        default="all",
+        help="Comma-separated parity modes, or 'all' (five-way) / 'chunked' (no single-item mode)",
     )
 
     serve_p = sub.add_parser("serve", help="Start the ThreadingHTTPServer API")
@@ -106,8 +186,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
         return 0 if report.all_passed else 1
 
+    if args.command == "trial":
+        payload = run_trial_command(args)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if payload["all_passed"] else 1
+
     if args.command == "serve":
-        server = create_http_server(host=args.host, port=args.port, db_path=args.db)
+        db_path = resolve_serve_db_path(args.db)
+        server = create_http_server(host=args.host, port=args.port, db_path=db_path)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
