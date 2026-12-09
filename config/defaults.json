@@ -1,0 +1,21 @@
+{
+  "policy_version": "v1",
+  "decimal_precision": 50,
+  "capacity_scale": 100.0,
+  "thickness_scale": 32.0,
+  "wait_scale": 1800.0,
+  "examiner_scale": 1.0,
+  "min_scale_floor": 1e-6,
+  "prior_strength": 4.0,
+  "sentinel_values": [-999.0, -9999.0],
+  "base_lr": 0.05,
+  "decay_gamma": 0.98,
+  "max_grad_norm": 2.5,
+  "timeout_limit_sec": 1800.0,
+  "min_bay_capacity": 1.0,
+  "soft_examiner_quota": 0.85,
+  "hard_examiner_quota": 1.25,
+  "heavy_coupon_mm": 24.0,
+  "heavy_tail_downweight": 0.65,
+  "late_grace_ms": 60000
+}
